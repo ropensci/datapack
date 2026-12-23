@@ -133,3 +133,102 @@ test_that("Resource map parsing works", {
   expect_match(relations[relations$predicate == datapack:::foafName, 'object'], "DataONE R Client")
       
 })
+
+test_that("dcterms:identifier literals never receive resolve URI prefix (#131)", {
+  library(datapack)
+  library(uuid)
+
+  doId <- sprintf("urn:uuid:%s", UUIDgenerate())
+  moId <- sprintf("urn:uuid:%s", UUIDgenerate())
+  extId <- sprintf("urn:uuid:%s", UUIDgenerate())
+  resolveBase <- "https://cn.dataone.org/cn/v2/resolve"
+  doResolveURI <- sprintf("%s/%s", resolveBase, utils::URLencode(doId, reserved=TRUE))
+
+  # Simulate a DataPackage whose relations retain a dcterms:identifier literal
+  # from an earlier parsed resource map before addMember() adds doId.
+  dp <- new("DataPackage")
+  dp <- insertRelationship(
+    dp,
+    subjectID=doResolveURI,
+    objectIDs=doId,
+    predicate=datapack:::DCTERMSidentifier,
+    subjectType="uri",
+    objectTypes="literal",
+    dataTypeURIs=datapack:::xsdString
+  )
+  dp <- insertRelationship(
+    dp,
+    subjectID=doId,
+    objectIDs=doId,
+    predicate=datapack:::provAtLocation,
+    subjectType="uri",
+    objectTypes="literal",
+    dataTypeURIs=datapack:::xsdString
+  )
+
+  data <- charToRaw("1,2,3\n4,5,6")
+  do <- new("DataObject", id=doId, data, format="text/csv")
+  mo <- new("DataObject", id=moId, data, format="eml://ecoinformatics.org/eml-2.1.1")
+  dp <- addMember(dp, do, mo)
+
+  tf <- tempfile(fileext=".rdf")
+  on.exit(unlink(tf), add=TRUE)
+  serializePackage(dp, tf)
+
+  parsed <- new("ResourceMap")
+  parsed <- parseRDF(parsed, rdf=tf, asText=FALSE)
+  triples <- getTriples(parsed, filter=FALSE)
+  freeResourceMap(parsed)
+
+  idTriples <- triples[triples$predicate == datapack:::DCTERMSidentifier, ]
+  expect_false(any(grepl(resolveBase, idTriples$object, fixed=TRUE)))
+  expect_equal(idTriples[idTriples$subject == doResolveURI, "object"], doId)
+
+  locTriples <- triples[triples$predicate == datapack:::provAtLocation, ]
+  expect_equal(locTriples$object, doId)
+
+  # Also verify resolve-prefixed identifiers passed directly to createFromTriples
+  # produce unencoded bare dcterms:identifier literals, stale resolve-prefixed
+  # dcterms:identifier literals in relations are decoded, resolve-prefixed
+  # ResourceMap ids avoid double URL-decoding, trailing slashes on resolveURI
+  # are handled, and http-URL external identifiers are preserved without wrapping.
+  extResolveURI <- sprintf("%s/%s", resolveBase, utils::URLencode(extId, reserved=TRUE))
+  httpExtURI <- "https://cn.dataone.org/cn/v1/object/doi:1234/ext1"
+  resMapId <- sprintf("%s/foo%%2520bar", resolveBase)
+  resMap <- new("ResourceMap", id=resMapId)
+  staleRels <- data.frame(
+    subject=c(doResolveURI, httpExtURI),
+    predicate=c(datapack:::DCTERMSidentifier, datapack:::RDFtype),
+    object=c(doResolveURI, datapack:::provONEdata),
+    subjectType=c("uri", "uri"),
+    objectType=c("literal", "uri"),
+    dataTypeURI=c(datapack:::xsdString, NA_character_),
+    stringsAsFactors=FALSE
+  )
+  resMap <- createFromTriples(
+    resMap,
+    relations=staleRels,
+    identifiers=list(doResolveURI),
+    resolveURI=paste0(resolveBase, "/"),
+    externalIdentifiers=list(extResolveURI, httpExtURI)
+  )
+  tf2 <- tempfile(fileext=".rdf")
+  on.exit(unlink(tf2), add=TRUE)
+  serializeRDF(resMap, tf2)
+  freeResourceMap(resMap)
+
+  parsed2 <- new("ResourceMap")
+  parsed2 <- parseRDF(parsed2, rdf=tf2, asText=FALSE)
+  triples2 <- getTriples(parsed2, filter=FALSE)
+  freeResourceMap(parsed2)
+
+  idTriples2 <- triples2[triples2$predicate == datapack:::DCTERMSidentifier, ]
+  expect_false(any(grepl(resolveBase, idTriples2$object, fixed=TRUE)))
+  expect_equal(idTriples2[idTriples2$subject == doResolveURI, "object"], doId)
+  expect_equal(idTriples2[idTriples2$subject == extResolveURI, "object"], extId)
+  expect_equal(idTriples2[idTriples2$subject == resMapId, "object"], "foo%20bar")
+  expect_equal(idTriples2[idTriples2$subject == httpExtURI, "object"], httpExtURI)
+
+  typeTriples2 <- triples2[triples2$predicate == datapack:::RDFtype & triples2$object == datapack:::provONEdata, ]
+  expect_equal(typeTriples2$subject, httpExtURI)
+})
