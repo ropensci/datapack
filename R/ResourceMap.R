@@ -137,7 +137,7 @@ setMethod("createFromTriples", signature("ResourceMap"), function(x, relations, 
   if(is.na(resolveURI)) {
     pkgResolveURI <- D1ResolveURI
   } else {
-    pkgResolveURI <- resolveURI
+    pkgResolveURI <- sub("/+$", "", resolveURI)
   }
   
   # The 'resolveURI' argument may be specified as blank if this is a resource map for a local datapackage. 
@@ -146,48 +146,47 @@ setMethod("createFromTriples", signature("ResourceMap"), function(x, relations, 
   if(nchar(pkgResolveURI) == 0) {
     aggregationId <- sprintf("%s#aggregation", x@id)
     resMapURI <- x@id
+    resMapLiteralId <- utils::URLdecode(x@id)
   } else {
     # Make sure that identifiers and DataONE URLs conform to the addition constraints that
     # DataONE puts on resource maps, described at purl.dataone.org/architecture/design/DataPackage.html#generating-resource-maps 
-    aggregationId <- sprintf("%s/%s#aggregation", pkgResolveURI, utils::URLencode(x@id, reserved=TRUE))
-    resMapURI <- paste(pkgResolveURI,  utils::URLencode(x@id, reserved=TRUE), sep="/")
+    resMapIds <- resolveIdentifierPair(x@id, pkgResolveURI)
+    resMapURI <- resMapIds$uri
+    aggregationId <- sprintf("%s#aggregation", resMapURI)
+    resMapLiteralId <- if (resMapIds$identifier != x@id) resMapIds$identifier else utils::URLdecode(x@id)
   }
   
   relations <- unique(relations)
   
   # Add each triple from the input data.frame into the Redland RDF model.
   if(nrow(relations) > 0) {
+      allIdentifiers <- c(unlist(identifiers), unlist(externalIdentifiers))
       for(i in seq_len(nrow(relations))) {
           triple <- relations[i,]
           subjectId <- triple[['subject']]
           objectId <- triple[['object']]
+          subjectType <- triple[['subjectType']]
+          objectType <- triple[['objectType']]
+          isUriSubject <- is.na(subjectType) || subjectType == "uri"
+          isUriObject <- is.na(objectType) || objectType == "uri"
           
           # Prepend the DataONE Production CN resolve URI to each identifier in the datapackage, when
-          # that identifier appears in the subject or object of a triple.
-          if (is.element(subjectId, externalIdentifiers) && ! grepl(pkgResolveURI, subjectId)) {
-              subjectId <-  utils::URLencode(subjectId, reserved=TRUE)
-              subjectId <- paste(pkgResolveURI, subjectId, sep="/")
+          # that identifier appears as a URI in the subject or object of a triple.
+          if (isUriSubject && is.element(subjectId, allIdentifiers)) {
+              subjectId <- resolveIdentifierPair(subjectId, pkgResolveURI)$uri
           }
           
-          if (is.element(objectId, externalIdentifiers) && ! grepl(pkgResolveURI, objectId)) {
-              objectId <-  utils::URLencode(objectId, reserved=TRUE)
-              objectId <- paste(pkgResolveURI, objectId, sep="/")
-          }
-     
-          # Prepend the DataONE Production CN resolve URI to each identifier in the datapackage, when
-          # that identifier appears in the subject or object of a triple.
-          if (is.element(subjectId, identifiers) && ! grepl(pkgResolveURI, subjectId) && ! grepl("^http", subjectId)) {
-              subjectId <-  utils::URLencode(subjectId, reserved=TRUE)
-              subjectId <- paste(pkgResolveURI, subjectId, sep="/")
+          if (isUriObject && is.element(objectId, allIdentifiers)) {
+              objectId <- resolveIdentifierPair(objectId, pkgResolveURI)$uri
           }
           
-          if (is.element(objectId, identifiers) && ! grepl(pkgResolveURI, objectId) && ! grepl("^http", objectId)) {
-              objectId <-  utils::URLencode(objectId, reserved=TRUE)
-              objectId <- paste(pkgResolveURI, objectId, sep="/")
+          # Ensure dcterms:identifier literals do not carry a prepended resolve URI.
+          if (triple[['predicate']] == DCTERMSidentifier && !is.na(objectType) && objectType == "literal") {
+              objectId <- resolveIdentifierPair(objectId, pkgResolveURI)$identifier
           }
           
           statement <- new("Statement", x@world, subjectId, triple[['predicate']], objectId, 
-                           triple[['subjectType']], triple[['objectType']], triple[['dataTypeURI']])
+                           subjectType, objectType, triple[['dataTypeURI']])
           addStatement(x@model, statement)
       }
   }
@@ -199,14 +198,11 @@ setMethod("createFromTriples", signature("ResourceMap"), function(x, relations, 
     # Also, Make sure that identifiers and DataONE URLs conform to the addition constraints that
     # DataONE puts on resource maps, described at purl.dataone.org/architecture/design/DataPackage.html#generating-resource-maps 
     # URLs are encoded, dcterms:identifier is not.
-    if (! grepl(pkgResolveURI, id) && ! grepl("http", id)) {
-      URIid <- sprintf("%s/%s", pkgResolveURI,  utils::URLencode(id, reserved=TRUE))
-    } else {
-      URIid <- id
-    }
+    resolved <- resolveIdentifierPair(id, pkgResolveURI)
+    URIid <- resolved$uri
     
     # Add the Dublic Core identifier relation for each object added to the data package
-    statement <- new("Statement", x@world, subject=URIid, predicate=DCTERMSidentifier, object=id, objectType="literal", datatype_uri=xsdString)
+    statement <- new("Statement", x@world, subject=URIid, predicate=DCTERMSidentifier, object=resolved$identifier, objectType="literal", datatype_uri=xsdString)
     addStatement(x@model, statement)
     
     # Add triples for each object that is aggregated
@@ -219,13 +215,10 @@ setMethod("createFromTriples", signature("ResourceMap"), function(x, relations, 
   }
   
   for(id in externalIdentifiers) {
-    if (! grepl(pkgResolveURI, id) && ! grepl("http", id)) {
-        URIid <- sprintf("%s/%s", pkgResolveURI,  utils::URLencode(id, reserved=TRUE))
-    } else {
-        URIid <- id
-    }
+    resolved <- resolveIdentifierPair(id, pkgResolveURI)
+    URIid <- resolved$uri
     # Add the Dublic Core identifier relation for each object added to the data package
-    statement <- new("Statement", x@world, subject=URIid, predicate=DCTERMSidentifier, object=id, objectType="literal", datatype_uri=xsdString)
+    statement <- new("Statement", x@world, subject=URIid, predicate=DCTERMSidentifier, object=resolved$identifier, objectType="literal", datatype_uri=xsdString)
     addStatement(x@model, statement)
   }
 
@@ -238,7 +231,7 @@ setMethod("createFromTriples", signature("ResourceMap"), function(x, relations, 
   #statement <- new("Statement", x@world, subject=resMapURI, predicate=DCTERMSmodified, object=currentTime, objectType="literal", datatype_uri=xsdDateTimeURI)
     
   # Add the identifier for the ResourceMap
-  statement <- new("Statement", x@world, subject=resMapURI, predicate=DCTERMSidentifier, object= utils::URLdecode(x@id),
+  statement <- new("Statement", x@world, subject=resMapURI, predicate=DCTERMSidentifier, object=resMapLiteralId,
                    objectType="literal", datatype_uri=xsdString)
   
   addStatement(x@model, statement)
@@ -682,4 +675,23 @@ checkIdMatch <- function(checkStr, pattern, identifiers) {
         }
     }
     return(NA_character_)
+}
+
+# Split an identifier that may already carry pkgResolveURI into its URI and unencoded literal identifier.
+resolveIdentifierPair <- function(id, pkgResolveURI) {
+    pkgResolveURI <- sub("/+$", "", pkgResolveURI)
+    if (nchar(pkgResolveURI) > 0) {
+        resolvePrefix <- sprintf("%s/", pkgResolveURI)
+        if (substr(id, 1L, nchar(resolvePrefix)) == resolvePrefix) {
+            bareId <- utils::URLdecode(substr(id, nchar(resolvePrefix) + 1L, nchar(id)))
+            return(list(uri=id, identifier=bareId))
+        }
+        if (!grepl("^http", id)) {
+            return(list(
+                uri=sprintf("%s/%s", pkgResolveURI, utils::URLencode(id, reserved=TRUE)),
+                identifier=id
+            ))
+        }
+    }
+    return(list(uri=id, identifier=id))
 }
